@@ -1,0 +1,7 @@
+- [x] Mapa SVG interativo (malha municipal real, zoom, teclado, tooltip, tabela alternativa)
+- [x] Filtros por doença, tipo de dado, região, mínimo de casos, município
+- [x] Comparação de até 3 municípios (3 doenças)
+- [x] Camada de API pronta (client/src/lib/api) — ver docs/INTEGRACAO.md
+- [ ] Back-end: ETL das 3 fontes + endpoint /api/dashboard + banco
+- [ ] Botão "Ver detalhes do município" (página de detalhe)
+- [ ] Teste com leitor de tela e simulador de daltonismo pela equipe de QA
