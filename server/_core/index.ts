@@ -9,9 +9,8 @@ import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { dashboardRouter } from "../routes/dashboards";
 
-async function startServer() {
+export async function createApp() {
   const app = express();
-  const server = createServer(app);
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
@@ -31,16 +30,30 @@ async function startServer() {
     })
   );
 
-  if (process.env.NODE_ENV === "development") {
-    await setupVite(app, server);
-  } else {
-    serveStatic(app);
-  }
-
-  const port = Number(process.env.PORT || "3000");
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
-  server.on("error", error => { console.error("Server failed:", error.message); process.exit(1); });
-  server.listen(port, "0.0.0.0", () => console.log(`Server listening on port ${port}`));
+  return app;
 }
 
-startServer().catch(error => { console.error(error); process.exit(1); });
+// Só inicia o servidor HTTP tradicional quando não estiver na Vercel
+if (!process.env.VERCEL) {
+  createApp()
+    .then(async (app) => {
+      const server = createServer(app);
+      if (process.env.NODE_ENV === "development") {
+        await setupVite(app, server);
+      } else {
+        serveStatic(app);
+      }
+
+      const port = Number(process.env.PORT || "3000");
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
+      server.on("error", (error) => {
+        console.error("Server failed:", error.message);
+        process.exit(1);
+      });
+      server.listen(port, "0.0.0.0", () => console.log(`Server listening on port ${port}`));
+    })
+    .catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
+}
