@@ -74,11 +74,16 @@ export const DASHBOARD_SNAPSHOT: DashboardSnapshot = {
 export const REGIONS = Array.from(new Set(MUNICIPALITIES.map((c) => c.region)));
 export const unitFor = (d: DiseaseKey) => (d === "all" ? "índice" : DISEASES.find((x) => x.key === d)!.unit);
 
-/** Valor da métrica já filtrado por tipo de dado. Em "all" devolve índice 0–100 (cada doença normalizada pelo maior valor do estado). */
-export function metricValue(c: MunicipalityDatum, d: DiseaseKey, measure = "all"): number {
-  const share = (k: Exclude<DiseaseKey, "all">) => DISEASES.find((x) => x.key === k)!.measures.find((m) => m.key === measure)?.share ?? 1;
-  if (d !== "all") return Math.round(c[d] * share(d));
+/**
+ * A API já devolve os valores da medida solicitada. Para a visão consolidada,
+ * normaliza cada doença usando o máximo do conjunto recebido (não do snapshot demo).
+ */
+export function metricValue(c: MunicipalityDatum, d: DiseaseKey, _measure = "all", municipalities: MunicipalityDatum[] = MUNICIPALITIES): number {
+  if (d !== "all") return Math.round(c[d]);
   const keys = ["mpox", "yellowFever", "flu"] as const;
-  return Math.round((keys.reduce((a, k) => a + c[k] / Math.max(...MUNICIPALITIES.map((m) => m[k]), 1), 0) / 3) * 100);
+  return Math.round((keys.reduce((sum, key) => {
+    const max = Math.max(...municipalities.map((municipality) => municipality[key]), 1);
+    return sum + c[key] / max;
+  }, 0) / keys.length) * 100);
 }
 export const attentionLabel = { low: "Atenção baixa", moderate: "Atenção moderada", high: "Atenção alta" } as const;

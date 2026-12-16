@@ -25,13 +25,13 @@ export function BahiaMap({ cities, visible, selected, compare, disease, measure,
   const drag = useRef<{ x: number; y: number } | null>(null);
   const meta = DISEASES.find((d) => d.key === disease); const ramp = meta?.ramp ?? ["#E8F0F0", "#B5D3D6", "#74AEB4", "#357F87", "#14494F"];
   const shape = meta?.shape ?? "circle";
-  const values = useMemo(() => Object.fromEntries(cities.map((c) => [c.name, metricValue(c, disease, measure)])), [cities, disease, measure]);
+  const values = useMemo(() => Object.fromEntries(cities.map((c) => [c.name, metricValue(c, disease, measure, cities)])), [cities, disease, measure]);
   const max = Math.max(...Object.values(values), 1);
   const step = (v: number) => Math.min(4, Math.floor((v / max) * 5));
   const vw = VB[2] / zoom, vh = VB[3] / zoom;
   const vx = Math.min(Math.max(pan.x + (VB[2] - vw) / 2, 0), VB[2] - vw), vy = Math.min(Math.max(pan.y + (VB[3] - vh) / 2, 0), VB[3] - vh);
   const click = (n: string) => (compareMode ? onToggleCompare(n) : onSelect(n));
-  const hv = cities.find((c) => c.name === (hover ?? selected))!;
+  const hv = cities.find((c) => c.name === (hover ?? selected));
   const unit = unitFor(disease);
 
   return <div className="bmap">
@@ -60,7 +60,7 @@ export function BahiaMap({ cities, visible, selected, compare, disease, measure,
           {cmp && <circle cx={g.cx} cy={g.cy} r={r + 5} className="bmap-ring" />}
           <text x={g.cx + o[0] * (r + 5)} y={g.cy + 4 + o[1] * 16} textAnchor={o[0] < 0 ? "end" : o[0] === 0 ? "middle" : "start"} fontSize={13 / Math.sqrt(zoom)} className="bmap-label">{c.name}</text></g>; })}
     </svg>}
-    <div className="bmap-tip" aria-live="polite"><strong>{hv.name}</strong> · {hv.region} · <b>{fmt(values[hv.name])}</b> {unit} · {attentionLabel[hv.attention]}</div>
+    <div className="bmap-tip" aria-live="polite">{hv ? <><strong>{hv.name}</strong> · {hv.region} · <b>{fmt(values[hv.name])}</b> {unit} · {attentionLabel[hv.attention]}</> : "Aguardando dados dos municípios."}</div>
     <div className="bmap-legend" aria-label="Legenda"><span>Menos</span>{ramp.map((c, i) => <i key={c} style={{ background: c }} title={`Faixa ${i + 1} de 5`} />)}<span>Mais ({fmt(max)} {unit})</span><span className="hatch-key"><i className="hatch" /> Fora do filtro</span><span><svg width="16" height="16" aria-hidden><Marker shape={shape} x={8} y={8} r={6} fill="#12292C" /></svg> {meta?.shortLabel ?? "Todas"}</span></div>
   </div>;
 }

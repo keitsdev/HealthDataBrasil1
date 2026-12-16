@@ -1,169 +1,233 @@
+import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
-import {
-  MUNICIPIOS_BA,
-  getCachedHealthData,
-  runMemoryEtlSync,
-} from "../services/etlServices";
+import { getSupabase } from "../_core/supabase";
+import { runSupabaseEtlSync } from "../services/etlServices";
 
 export const dashboardRouter = Router();
 
 const MONTH_NAMES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+const DISEASES = ["mpox", "yellowFever", "flu"] as const;
+type Disease = (typeof DISEASES)[number];
+type DashboardRow = {
+  codigo_ibge_7: string;
+  doenca: Disease;
+  medida: string;
+  competencia: string;
+  quantidade: number | string;
+};
 
-function getCompetenciasForPeriod(period: string): string[] {
+type MunicipalityRow = { codigo_ibge_7: string; nome: string; regiao: string };
+
+function getCompetenciasForPeriod(period: string, now = new Date()): string[] {
   const monthsBack = period === "30d" ? 1 : period === "year" ? 12 : 6;
   const result: string[] = [];
-  const now = new Date();
-
-  for (let i = monthsBack - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    result.push(`${yyyy}-${mm}`);
+  for (let i = monthsBack - 1; i >= 0; i -= 1) {
+    const date = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    result.push(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`);
   }
   return result;
+}
+
+function asString(value: unknown, fallback: string): string {
+  if (Array.isArray(value)) return String(value[0] ?? fallback);
+  return value == null ? fallback : String(value);
+}
+
+function asArray(value: unknown): string[] {
+  if (value == null) return [];
+  return (Array.isArray(value) ? value : [value]).map(String).filter(Boolean);
+}
+
+function sumRecords(records: DashboardRow[], predicate: (record: DashboardRow) => boolean): number {
+  return records.reduce((sum, record) => predicate(record) ? sum + Number(record.quantidade || 0) : sum, 0);
+}
+
+function isDisease(value: string): value is Disease {
+  return (DISEASES as readonly string[]).includes(value);
+}
+
+function isValidSyncToken(authorization: string | undefined, expected: string): boolean {
+  const token = authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) return false;
+  const received = Buffer.from(token);
+  const configured = Buffer.from(expected);
+  return received.length === configured.length && timingSafeEqual(received, configured);
 }
 
 // GET /api/dashboard?uf=BA&disease=...&measure=...&period=...&minValue=...&municipio=...
 dashboardRouter.get("/dashboard", async (req, res) => {
   try {
-    let { records, updatedAt } = getCachedHealthData();
+    const diseaseParam = asString(req.query.disease, "all");
+    const disease = diseaseParam === "all" || isDisease(diseaseParam) ? diseaseParam : null;
+    if (!disease) return res.status(400).json({ error: "Doença inválida." });
 
-    // Se o cache ainda estiver vazio na primeira requisição, dispara a coleta inicial
-    if (!updatedAt) {
-      await runMemoryEtlSync();
-      ({ records, updatedAt } = getCachedHealthData());
+    const requestedPeriod = asString(req.query.period, "6m");
+    const period = ["30d", "6m", "year"].includes(requestedPeriod) ? requestedPeriod : "6m";
+    const measure = asString(req.query.measure, "all");
+    const minValue = Number(asString(req.query.minValue, "0"));
+    if (!Number.isFinite(minValue) || minValue < 0) {
+      return res.status(400).json({ error: "minValue deve ser um número maior ou igual a zero." });
     }
 
-    const disease = String(req.query.disease || "all");
-    const measure = String(req.query.measure || "all");
-    const period = String(req.query.period || "6m");
-    const minValue = Number(req.query.minValue || 0);
+    const municipalityFilter = asArray(req.query.municipio);
+    const periodCompetencies = getCompetenciasForPeriod(period);
+    const trendCompetencies = getCompetenciasForPeriod("6m");
+    const competencies = Array.from(new Set([...periodCompetencies, ...trendCompetencies]));
+    const supabase = getSupabase();
 
-    const rawMunicipios = req.query.municipio;
-    const municipioFilter = Array.isArray(rawMunicipios)
-      ? rawMunicipios.map(String)
-      : rawMunicipios
-      ? [String(rawMunicipios)]
-      : [];
+    let municipalitiesQuery = supabase
+      .from("municipalities")
+      .select("codigo_ibge_7,nome,regiao")
+      .order("nome", { ascending: true });
+    if (municipalityFilter.length) {
+      municipalitiesQuery = municipalitiesQuery.in("codigo_ibge_7", municipalityFilter);
+    }
 
-    const competencias = getCompetenciasForPeriod(period);
-    const filteredRecords = records.filter((r) => competencias.includes(r.competencia));
+    const [municipalityResult, recordsResult, updatedResult] = await Promise.all([
+      municipalitiesQuery,
+      supabase
+        .from("dashboard_monthly_records")
+        .select("codigo_ibge_7,doenca,medida,competencia,quantidade")
+        .in("competencia", competencies),
+      supabase
+        .from("health_records")
+        .select("coletado_em")
+        .order("coletado_em", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
 
-    // Série temporal dos últimos 6 meses
-    const trendCompetencias = getCompetenciasForPeriod("6m");
-    const trend = trendCompetencias.map((comp) => {
-      const monthIdx = Number(comp.split("-")[1]) - 1;
-      const sumDisease = (d: "mpox" | "yellowFever" | "flu") =>
-        records
-          .filter((r) => r.competencia === comp && r.doenca === d && r.medida === "all")
-          .reduce((acc, r) => acc + r.quantidade, 0);
+    if (municipalityResult.error) throw new Error(`Falha ao consultar municípios: ${municipalityResult.error.message}`);
+    if (recordsResult.error) throw new Error(`Falha ao consultar dados de saúde: ${recordsResult.error.message}`);
+    if (updatedResult.error) throw new Error(`Falha ao consultar atualização: ${updatedResult.error.message}`);
 
+    const municipalitiesInDb = (municipalityResult.data ?? []) as MunicipalityRow[];
+    const records = (recordsResult.data ?? []) as DashboardRow[];
+    const periodSet = new Set(periodCompetencies);
+    const filteredRecords = records.filter((record) => periodSet.has(record.competencia));
+
+    const trend = trendCompetencies.map((competence) => {
+      const monthIndex = Number(competence.slice(5, 7)) - 1;
+      const valueFor = (d: Disease) => sumRecords(records, (record) =>
+        record.competencia === competence && record.doenca === d && record.medida === "all"
+      );
       return {
-        month: MONTH_NAMES[monthIdx] || comp,
-        mpox: sumDisease("mpox"),
-        yellowFever: sumDisease("yellowFever"),
-        flu: sumDisease("flu"),
+        month: MONTH_NAMES[monthIndex] ?? competence,
+        mpox: valueFor("mpox"),
+        yellowFever: valueFor("yellowFever"),
+        flu: valueFor("flu"),
       };
     });
 
-    const lastComp = competencias[competencias.length - 1];
-    const prevComp = competencias.length > 1 ? competencias[competencias.length - 2] : lastComp;
+    const currentTrendMonth = trendCompetencies[trendCompetencies.length - 1];
+    const previousTrendMonth = trendCompetencies[trendCompetencies.length - 2] ?? currentTrendMonth;
 
-    const municipalities = MUNICIPIOS_BA.filter(
-      (m) => municipioFilter.length === 0 || municipioFilter.includes(m.codigo_ibge_7)
-    )
-      .map((m) => {
-        const getVal = (d: "mpox" | "yellowFever" | "flu") => {
-          const targetMeasure = disease === d ? measure : "all";
-          return filteredRecords
-            .filter(
-              (r) =>
-                r.codigo_ibge_7 === m.codigo_ibge_7 &&
-                r.doenca === d &&
-                r.medida === targetMeasure
-            )
-            .reduce((acc, r) => acc + r.quantidade, 0);
-        };
-
-        const mpox = getVal("mpox");
-        const yellowFever = getVal("yellowFever");
-        const flu = getVal("flu");
-
-        // Variação percentual mês atual vs mês anterior
-        const sumMonth = (comp: string) =>
-          records
-            .filter(
-              (r) =>
-                r.codigo_ibge_7 === m.codigo_ibge_7 &&
-                r.competencia === comp &&
-                r.medida === "all"
-            )
-            .reduce((acc, r) => acc + r.quantidade, 0);
-
-        const currTotal = sumMonth(lastComp);
-        const prevTotal = sumMonth(prevComp);
-        const trendPct =
-          prevTotal > 0
-            ? Math.round(((currTotal - prevTotal) / prevTotal) * 100)
-            : currTotal > 0
-            ? 10
-            : 0;
-
-        // Nível de atenção epidemiológica
-        const attention: "low" | "moderate" | "high" =
-          yellowFever >= 3 || mpox >= 50 || flu >= 4000
-            ? "high"
-            : yellowFever >= 1 || mpox >= 15 || flu >= 1200
+    let resultMunicipalities = municipalitiesInDb.map((municipality) => {
+      const valueForDisease = (targetDisease: Disease) => {
+        const targetMeasure = disease === targetDisease ? measure : "all";
+        return sumRecords(filteredRecords, (record) =>
+          record.codigo_ibge_7 === municipality.codigo_ibge_7 &&
+          record.doenca === targetDisease &&
+          record.medida === targetMeasure
+        );
+      };
+      const mpox = valueForDisease("mpox");
+      const yellowFever = valueForDisease("yellowFever");
+      const flu = valueForDisease("flu");
+      const monthTotal = (competence: string) => sumRecords(records, (record) =>
+        record.codigo_ibge_7 === municipality.codigo_ibge_7 &&
+        record.competencia === competence &&
+        record.medida === "all"
+      );
+      const currentTotal = monthTotal(currentTrendMonth);
+      const previousTotal = monthTotal(previousTrendMonth);
+      const trendPct = previousTotal > 0
+        ? Math.round(((currentTotal - previousTotal) / previousTotal) * 100)
+        : currentTotal > 0 ? 10 : 0;
+      const attention: "low" | "moderate" | "high" =
+        yellowFever >= 3 || mpox >= 50 || flu >= 4000
+          ? "high"
+          : yellowFever >= 1 || mpox >= 15 || flu >= 1200
             ? "moderate"
             : "low";
 
-        return {
-          name: m.nome,
-          code: m.codigo_ibge_7,
-          region: m.regiao,
-          mpox,
-          yellowFever,
-          flu,
-          trend: trendPct,
-          attention,
-        };
-      })
-      .filter((m) => {
-        if (!minValue) return true;
-        if (disease === "mpox") return m.mpox >= minValue;
-        if (disease === "yellowFever") return m.yellowFever >= minValue;
-        if (disease === "flu") return m.flu >= minValue;
-        return m.mpox + m.yellowFever + m.flu >= minValue;
-      });
+      return {
+        name: municipality.nome,
+        code: municipality.codigo_ibge_7,
+        region: municipality.regiao,
+        mpox,
+        yellowFever,
+        flu,
+        trend: trendPct,
+        attention,
+      };
+    });
+
+    resultMunicipalities = resultMunicipalities.filter((municipality) => {
+      if (minValue === 0) return true;
+      if (disease === "mpox") return municipality.mpox >= minValue;
+      if (disease === "yellowFever") return municipality.yellowFever >= minValue;
+      if (disease === "flu") return municipality.flu >= minValue;
+      return municipality.mpox + municipality.yellowFever + municipality.flu >= minValue;
+    });
 
     const totals = {
-      mpox: municipalities.reduce((acc, m) => acc + m.mpox, 0),
-      yellowFever: municipalities.reduce((acc, m) => acc + m.yellowFever, 0),
-      flu: municipalities.reduce((acc, m) => acc + m.flu, 0),
+      mpox: resultMunicipalities.reduce((total, municipality) => total + municipality.mpox, 0),
+      yellowFever: resultMunicipalities.reduce((total, municipality) => total + municipality.yellowFever, 0),
+      flu: resultMunicipalities.reduce((total, municipality) => total + municipality.flu, 0),
     };
 
-    const formattedDate = (updatedAt || new Date()).toLocaleString("pt-BR", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const rawUpdatedAt = (updatedResult.data as { coletado_em?: string } | null)?.coletado_em;
+    const updatedAt = rawUpdatedAt
+      ? new Date(rawUpdatedAt).toLocaleString("pt-BR", {
+          day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "America/Bahia",
+        })
+      : "Sem dados coletados";
 
-    return res.json({
-      updatedAt: formattedDate,
-      municipalities,
-      totals,
-      trend,
+    return res.json({ updatedAt, municipalities: resultMunicipalities, totals, trend });
+  } catch (error) {
+    console.error("[GET /api/dashboard]", error);
+    return res.status(500).json({
+      error: error instanceof Error ? error.message : "Erro ao consultar o dashboard no Supabase.",
     });
-  } catch (err: any) {
-    console.error("[GET /api/dashboard]", err);
-    return res.status(500).json({ error: err?.message || "Erro ao montar dashboard." });
   }
 });
 
-// POST /api/etl/sync -> Força atualização manual do cache em memória
-dashboardRouter.post("/etl/sync", async (_req, res) => {
-  const summary = await runMemoryEtlSync();
-  return res.json({ status: "completed", summary });
+// POST /api/etl/sync — protegido para não deixar qualquer visitante iniciar coletas custosas.
+dashboardRouter.post("/etl/sync", async (req, res) => {
+  const expectedToken = process.env.ETL_SYNC_SECRET;
+  if (!expectedToken) {
+    return res.status(503).json({ error: "ETL desabilitado: configure ETL_SYNC_SECRET no servidor." });
+  }
+  if (!isValidSyncToken(req.header("authorization"), expectedToken)) {
+    return res.status(401).json({ error: "Não autorizado." });
+  }
+
+  try {
+    const summary = await runSupabaseEtlSync();
+    const allOk = Object.values(summary).every((source) => source.ok);
+    return res.status(allOk ? 200 : 207).json({ status: allOk ? "completed" : "partial", summary });
+  } catch (error) {
+    console.error("[POST /api/etl/sync]", error);
+    return res.status(500).json({
+      error: error instanceof Error ? error.message : "Erro ao sincronizar dados.",
+    });
+  }
+});
+
+// Endpoint simples para verificar a conectividade da função com Supabase sem expor segredos.
+dashboardRouter.get("/health/db", async (_req, res) => {
+  try {
+    const { count, error } = await getSupabase()
+      .from("municipalities")
+      .select("codigo_ibge_7", { count: "exact", head: true });
+    if (error) throw error;
+    return res.json({ status: "ok", database: "supabase", municipalities: count ?? 0 });
+  } catch (error) {
+    console.error("[GET /api/health/db]", error);
+    return res.status(500).json({
+      status: "error",
+      error: error instanceof Error ? error.message : "Falha na conexão Supabase.",
+    });
+  }
 });

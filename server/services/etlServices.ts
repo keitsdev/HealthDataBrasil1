@@ -1,10 +1,18 @@
+import { getSupabase } from "../_core/supabase";
+
 export interface HealthRecord {
   codigo_ibge_7: string;
   doenca: "mpox" | "yellowFever" | "flu";
   medida: "all" | "confirmed" | "suspected" | "positive" | "closed";
-  competencia: string; // Ex: '2026-12'
+  competencia: string; // YYYY-MM
   quantidade: number;
 }
+
+type SourceCode = "mpox_api" | "yellow_fever_api" | "esus_opensearch";
+type DiseaseKey = HealthRecord["doenca"];
+type MeasureKey = HealthRecord["medida"];
+type BucketMap = Map<string, number>;
+type RawRow = Record<string, unknown>;
 
 export const MUNICIPIOS_BA = [
   { codigo_ibge_7: "2927408", codigo_ibge_6: "292740", nome: "Salvador", regiao: "Leste" },
@@ -19,20 +27,15 @@ export const MUNICIPIOS_BA = [
   { codigo_ibge_7: "2900702", codigo_ibge_6: "290070", nome: "Alagoinhas", regiao: "Leste" },
   { codigo_ibge_7: "2910727", codigo_ibge_6: "291072", nome: "Eunápolis", regiao: "Sul" },
   { codigo_ibge_7: "2924009", codigo_ibge_6: "292400", nome: "Paulo Afonso", regiao: "Norte" },
-];
+] as const;
 
 const IBGE_6_TO_7: Record<string, string> = Object.fromEntries(
-  MUNICIPIOS_BA.map((m) => [m.codigo_ibge_6, m.codigo_ibge_7])
+  MUNICIPIOS_BA.map((municipality) => [municipality.codigo_ibge_6, municipality.codigo_ibge_7])
 );
-const VALID_IBGE_7 = new Set(MUNICIPIOS_BA.map((m) => m.codigo_ibge_7));
-
-// Cache em memória do servidor
-let memoryCache: HealthRecord[] = [];
-let lastUpdatedAt: Date | null = null;
-
-export function getCachedHealthData() {
-  return { records: memoryCache, updatedAt: lastUpdatedAt };
-}
+const VALID_IBGE_7 = new Set<string>(MUNICIPIOS_BA.map((municipality) => municipality.codigo_ibge_7));
+const PAGE_SIZE = 1000;
+const DEFAULT_MAX_PAGES = 20;
+const UPSERT_CHUNK_SIZE = 500;
 
 function normalizeIbge7(rawCode: unknown): string | null {
   const digits = String(rawCode ?? "").replace(/\D/g, "");
@@ -41,108 +44,129 @@ function normalizeIbge7(rawCode: unknown): string | null {
   return null;
 }
 
-function extractCompetencia(rawDate: unknown): string {
-  const str = String(rawDate ?? "");
-  const isoMatch = str.match(/^(\d{4})-(\d{2})/);
-  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}`;
-  const brMatch = str.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-  if (brMatch) return `${brMatch[3]}-${brMatch[2]}`;
-  return new Date().toISOString().slice(0, 7);
+function extractCompetencia(rawDate: unknown): string | null {
+  const value = String(rawDate ?? "");
+  const iso = value.match(/^(\d{4})-(\d{2})/);
+  if (iso && Number(iso[2]) >= 1 && Number(iso[2]) <= 12) return `${iso[1]}-${iso[2]}`;
+  const brazilian = value.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brazilian && Number(brazilian[2]) >= 1 && Number(brazilian[2]) <= 12) {
+    return `${brazilian[3]}-${brazilian[2]}`;
+  }
+  return null; // Não atribui um mês inventado a registros sem data.
 }
 
-/** 1. Coleta Mpox (API Dados Abertos - raiz do host) */
-async function fetchMpox(buckets: Map<string, number>): Promise<number> {
-  const url = "https://apidadosabertos.saude.gov.br/vigilancia-e-meio-ambiente/mpox?limit=1000&offset=0";
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Mpox API HTTP ${res.status}`);
+function putBucket(buckets: BucketMap, ibge: string, disease: DiseaseKey, measure: MeasureKey, month: string, amount = 1) {
+  const key = `${ibge}|${disease}|${measure}|${month}`;
+  buckets.set(key, (buckets.get(key) ?? 0) + amount);
+}
 
-  const json = await res.json();
-  const records: any[] = json.mpox || json.data || json.registros || (Array.isArray(json) ? json : []);
-  let count = 0;
+function rowsFromPayload(payload: unknown, keys: string[]): RawRow[] {
+  if (Array.isArray(payload)) return payload as RawRow[];
+  if (!payload || typeof payload !== "object") return [];
+  const record = payload as Record<string, unknown>;
+  for (const key of keys) {
+    if (Array.isArray(record[key])) return record[key] as RawRow[];
+  }
+  if (Array.isArray(record.data)) return record.data as RawRow[];
+  if (Array.isArray(record.registros)) return record.registros as RawRow[];
+  return [];
+}
 
-  for (const row of records) {
+function getMaxPages(): number {
+  const configured = Number(process.env.HEALTH_API_MAX_PAGES ?? DEFAULT_MAX_PAGES);
+  return Number.isInteger(configured) && configured > 0 ? Math.min(configured, 100) : DEFAULT_MAX_PAGES;
+}
+
+/** Coleta limit/offset com limite para não exceder o tempo da função serverless. */
+async function fetchAllPages(url: string, payloadKeys: string[]) {
+  const rows: RawRow[] = [];
+  let offset = 0;
+  let pages = 0;
+  const maxPages = getMaxPages();
+
+  while (pages < maxPages) {
+    const pageUrl = new URL(url);
+    pageUrl.searchParams.set("limit", String(PAGE_SIZE));
+    pageUrl.searchParams.set("offset", String(offset));
+
+    const response = await fetch(pageUrl, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`API HTTP ${response.status} (${pageUrl.pathname})`);
+    const page = rowsFromPayload(await response.json(), payloadKeys);
+    rows.push(...page);
+    pages += 1;
+
+    if (page.length < PAGE_SIZE) return { rows, pages, truncated: false };
+    offset += page.length;
+  }
+
+  return { rows, pages, truncated: true };
+}
+
+async function collectMpox() {
+  const buckets: BucketMap = new Map();
+  const result = await fetchAllPages(
+    "https://apidadosabertos.saude.gov.br/vigilancia-e-meio-ambiente/mpox",
+    ["mpox"]
+  );
+
+  for (const row of result.rows) {
     const uf = String(row.sg_uf || row.uf || row.uf_residencia || "").toUpperCase();
     if (uf && uf !== "BA") continue;
+    const ibge = normalizeIbge7(row.co_mun_res || row.codigo_ibge || row.municipio_ibge);
+    const month = extractCompetencia(row.dt_notific || row.data_notificacao || row.dt_sin_pri);
+    if (!ibge || !month) continue;
 
-    const ibge7 = normalizeIbge7(row.co_mun_res || row.codigo_ibge || row.municipio_ibge);
-    if (!ibge7) continue;
-
-    const comp = extractCompetencia(row.dt_notific || row.data_notificacao || row.dt_sin_pri);
-    const classificacao = String(row.classi_fin || row.classificacao || "").toLowerCase();
-
-    const add = (medida: HealthRecord["medida"]) => {
-      const key = `${ibge7}|mpox|${medida}|${comp}`;
-      buckets.set(key, (buckets.get(key) ?? 0) + 1);
-    };
-
-    add("all");
-    if (classificacao.includes("confirmado") || classificacao === "1") {
-      add("confirmed");
-    } else {
-      add("suspected");
-    }
-    count++;
+    const classification = String(row.classi_fin || row.classificacao || "").toLowerCase();
+    putBucket(buckets, ibge, "mpox", "all", month);
+    putBucket(
+      buckets,
+      ibge,
+      "mpox",
+      classification.includes("confirmado") || classification === "1" ? "confirmed" : "suspected",
+      month
+    );
   }
-  return count;
+  return { buckets, sourceRows: result.rows.length, pages: result.pages, truncated: result.truncated };
 }
 
-/** 2. Coleta Febre Amarela - Epizootias (API Dados Abertos - raiz do host) */
-async function fetchYellowFever(buckets: Map<string, number>): Promise<number> {
-  const url = "https://apidadosabertos.saude.gov.br/arboviroses/febre-amarela-epzootias?limit=1000&offset=0";
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Febre Amarela API HTTP ${res.status}`);
+async function collectYellowFever() {
+  const buckets: BucketMap = new Map();
+  const result = await fetchAllPages(
+    "https://apidadosabertos.saude.gov.br/arboviroses/febre-amarela-epzootias",
+    ["febre_amarela_epzootias", "epizootias"]
+  );
 
-  const json = await res.json();
-  const records: any[] =
-    json.febre_amarela_epzootias || json.epizootias || json.data || (Array.isArray(json) ? json : []);
-  let count = 0;
-
-  for (const row of records) {
+  for (const row of result.rows) {
     const uf = String(row.sg_uf || row.uf_ocorrencia || row.uf || "").toUpperCase();
     if (uf && uf !== "BA") continue;
+    const ibge = normalizeIbge7(row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia);
+    const year = row.ano_ocor || row.ano;
+    const monthNumber = row.mes_ocor || row.mes;
+    const month = year && monthNumber
+      ? `${String(year).padStart(4, "0")}-${String(monthNumber).padStart(2, "0")}`
+      : extractCompetencia(row.dt_ocor || row.data_ocorrencia);
+    if (!ibge || !month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) continue;
 
-    const ibge7 = normalizeIbge7(row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia);
-    if (!ibge7) continue;
-
-    const ano = row.ano_ocor || row.ano;
-    const mes = row.mes_ocor || row.mes;
-    const comp =
-      ano && mes
-        ? `${String(ano).padStart(4, "0")}-${String(mes).padStart(2, "0")}`
-        : extractCompetencia(row.dt_ocor || row.data_ocorrencia);
-
-    const status = String(row.classificacao || row.situacao || "").toLowerCase();
-    const add = (medida: HealthRecord["medida"]) => {
-      const key = `${ibge7}|yellowFever|${medida}|${comp}`;
-      buckets.set(key, (buckets.get(key) ?? 0) + 1);
-    };
-
-    add("all");
-    if (status.includes("confirmad")) {
-      add("confirmed");
-    } else {
-      add("suspected");
-    }
-    count++;
+    const classification = String(row.classificacao || row.situacao || "").toLowerCase();
+    putBucket(buckets, ibge, "yellowFever", "all", month);
+    putBucket(buckets, ibge, "yellowFever", classification.includes("confirmad") ? "confirmed" : "suspected", month);
   }
-  return count;
+  return { buckets, sourceRows: result.rows.length, pages: result.pages, truncated: result.truncated };
 }
 
-/** 3. Coleta Síndrome Gripal (OpenSearch e-SUS Notifica) */
-async function fetchFlu(buckets: Map<string, number>): Promise<number> {
-  const esusUrl = process.env.ESUS_OPENSEARCH_URL;
+async function collectFlu() {
+  const buckets: BucketMap = new Map();
+  const endpoint = process.env.ESUS_OPENSEARCH_URL;
   const user = process.env.ESUS_OPENSEARCH_USER;
-  const pass = process.env.ESUS_OPENSEARCH_PASS;
+  const password = process.env.ESUS_OPENSEARCH_PASS;
+  if (!endpoint || !user || !password) {
+    throw new Error("e-SUS não configurado: defina ESUS_OPENSEARCH_URL, ESUS_OPENSEARCH_USER e ESUS_OPENSEARCH_PASS.");
+  }
 
-  if (!esusUrl || !user || !pass) return 0;
-
-  const auth = Buffer.from(`${user}:${pass}`).toString("base64");
-  const res = await fetch(esusUrl, {
+  const auth = Buffer.from(`${user}:${password}`).toString("base64");
+  const response = await fetch(endpoint, {
     method: "POST",
-    headers: {
-      Authorization: `Basic ${auth}`,
-      "Content-Type": "application/json",
-    },
+    headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       size: 0,
       query: { terms: { municipioIBGE: Array.from(VALID_IBGE_7) } },
@@ -158,56 +182,122 @@ async function fetchFlu(buckets: Map<string, number>): Promise<number> {
       },
     }),
   });
+  if (!response.ok) throw new Error(`e-SUS OpenSearch HTTP ${response.status}`);
 
-  if (!res.ok) throw new Error(`e-SUS OpenSearch HTTP ${res.status}`);
-  const data = await res.json();
-  const munBuckets = data?.aggregations?.por_municipio?.buckets ?? [];
-  let total = 0;
-
-  for (const mun of munBuckets) {
-    const ibge7 = normalizeIbge7(mun.key);
-    if (!ibge7) continue;
-
-    for (const mes of mun.por_mes?.buckets ?? []) {
-      const comp = String(mes.key_as_string);
-      const count = Number(mes.doc_count ?? 0);
-      buckets.set(`${ibge7}|flu|all|${comp}`, count);
-      total += count;
+  const data = await response.json() as any;
+  const municipalities = data?.aggregations?.por_municipio?.buckets ?? [];
+  let sourceRows = 0;
+  for (const municipality of municipalities) {
+    const ibge = normalizeIbge7(municipality.key);
+    if (!ibge) continue;
+    for (const monthBucket of municipality.por_mes?.buckets ?? []) {
+      const month = String(monthBucket.key_as_string ?? "");
+      const quantity = Number(monthBucket.doc_count ?? 0);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !Number.isFinite(quantity) || quantity < 0) continue;
+      putBucket(buckets, ibge, "flu", "all", month, quantity);
+      sourceRows += quantity;
     }
   }
-  return total;
+  return { buckets, sourceRows, pages: 1, truncated: false };
 }
 
-export async function runMemoryEtlSync() {
-  const buckets = new Map<string, number>();
-  const status: Record<string, { ok: boolean; count: number; error?: string }> = {};
+const COLLECTORS: Array<{
+  disease: DiseaseKey;
+  source: SourceCode;
+  collect: () => Promise<{ buckets: BucketMap; sourceRows: number; pages: number; truncated: boolean }>;
+}> = [
+  { disease: "mpox", source: "mpox_api", collect: collectMpox },
+  { disease: "yellowFever", source: "yellow_fever_api", collect: collectYellowFever },
+  { disease: "flu", source: "esus_opensearch", collect: collectFlu },
+];
 
-  for (const [name, fn] of [
-    ["mpox", fetchMpox],
-    ["yellowFever", fetchYellowFever],
-    ["flu", fetchFlu],
-  ] as const) {
+function mapToRows(buckets: BucketMap, source: SourceCode) {
+  return Array.from(buckets.entries(), ([key, quantity]) => {
+    const [codigo_ibge_7, doenca, medida, competencia] = key.split("|");
+    return {
+      codigo_ibge_7,
+      doenca,
+      medida,
+      competencia,
+      quantidade: quantity,
+      fonte_codigo: source,
+      coletado_em: new Date().toISOString(),
+    };
+  });
+}
+
+async function saveRows(source: SourceCode, rows: ReturnType<typeof mapToRows>) {
+  const supabase = getSupabase();
+  for (let start = 0; start < rows.length; start += UPSERT_CHUNK_SIZE) {
+    const chunk = rows.slice(start, start + UPSERT_CHUNK_SIZE);
+    const { error } = await supabase.from("health_records").upsert(chunk, {
+      onConflict: "codigo_ibge_7,doenca,medida,competencia,fonte_codigo",
+    });
+    if (error) throw new Error(`Falha ao gravar ${source} no Supabase: ${error.message}`);
+  }
+}
+
+/** Coleta cada fonte isoladamente e atualiza as contagens persistentes no Supabase. */
+export async function runSupabaseEtlSync() {
+  const supabase = getSupabase();
+  const summary: Record<string, {
+    ok: boolean;
+    count: number;
+    rowsUpserted?: number;
+    pages?: number;
+    truncated?: boolean;
+    error?: string;
+  }> = {};
+
+  for (const item of COLLECTORS) {
+    let runId: number | null = null;
     try {
-      const count = await fn(buckets);
-      status[name] = { ok: true, count };
-    } catch (err: any) {
-      status[name] = { ok: false, count: 0, error: err?.message };
+      const { data: run, error: runInsertError } = await supabase
+        .from("etl_runs")
+        .insert({ fonte_codigo: item.source, status: "running" })
+        .select("id")
+        .single();
+      if (runInsertError) throw new Error(`Não foi possível iniciar o log do ETL: ${runInsertError.message}`);
+      runId = Number(run.id);
+
+      const collected = await item.collect();
+      if (collected.truncated) {
+        const message = `Coleta interrompida no limite de páginas (${getMaxPages()}); nenhum dado parcial foi gravado. Aumente HEALTH_API_MAX_PAGES ou implemente sincronização incremental.`;
+        const { error: runUpdateError } = await supabase
+          .from("etl_runs")
+          .update({ status: "failed", registros_lidos: collected.sourceRows, finalizado_em: new Date().toISOString(), mensagem_erro: message })
+          .eq("id", runId);
+        if (runUpdateError) throw new Error(`Não foi possível fechar o log ETL: ${runUpdateError.message}`);
+        summary[item.disease] = { ok: false, count: collected.sourceRows, rowsUpserted: 0, pages: collected.pages, truncated: true, error: message };
+        continue;
+      }
+
+      const rows = mapToRows(collected.buckets, item.source);
+      await saveRows(item.source, rows);
+      const { error: runUpdateError } = await supabase
+        .from("etl_runs")
+        .update({ status: "completed", registros_lidos: collected.sourceRows, finalizado_em: new Date().toISOString(), mensagem_erro: null })
+        .eq("id", runId);
+      if (runUpdateError) throw new Error(`Dados gravados, mas não foi possível fechar o log ETL: ${runUpdateError.message}`);
+
+      summary[item.disease] = {
+        ok: true,
+        count: collected.sourceRows,
+        rowsUpserted: rows.length,
+        pages: collected.pages,
+        truncated: false,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (runId !== null) {
+        await supabase
+          .from("etl_runs")
+          .update({ status: "failed", finalizado_em: new Date().toISOString(), mensagem_erro: message })
+          .eq("id", runId);
+      }
+      summary[item.disease] = { ok: false, count: 0, error: message };
     }
   }
 
-  // Atualiza cache em memória se houver novos registros coletados
-  if (buckets.size > 0) {
-    memoryCache = Array.from(buckets.entries()).map(([key, quantidade]) => {
-      const [codigo_ibge_7, doenca, medida, competencia] = key.split("|") as [
-        string,
-        HealthRecord["doenca"],
-        HealthRecord["medida"],
-        string
-      ];
-      return { codigo_ibge_7, doenca, medida, competencia, quantidade };
-    });
-  }
-
-  lastUpdatedAt = new Date();
-  return status;
+  return summary;
 }
