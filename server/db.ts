@@ -1,6 +1,6 @@
-import type { InsertUser } from "../drizzle/schema";
-import { ENV } from "./_core/env";
-import { getSupabase } from "./_core/supabase";
+import type { InsertUser } from "../drizzle/schema.js";
+import { ENV } from "./_core/env.js";
+import { getSupabase } from "./_core/supabase.js";
 
 export async function getDb() {
   try {

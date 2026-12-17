@@ -1,4 +1,4 @@
-import { getSupabase } from "../_core/supabase";
+import { getSupabase } from "../_core/supabase.js";
 
 export interface HealthRecord {
   codigo_ibge_7: string;

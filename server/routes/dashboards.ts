@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
-import { getSupabase } from "../_core/supabase";
-import { runSupabaseEtlSync } from "../services/etlServices";
+import { getSupabase } from "../_core/supabase.js";
+import { runSupabaseEtlSync } from "../services/etlServices.js";
 
 export const dashboardRouter = Router();
 
