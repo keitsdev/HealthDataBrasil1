@@ -2,12 +2,11 @@ import "dotenv/config";
 import express from "express";
 import { createServer } from "http";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
-import { registerOAuthRoutes } from "./oauth.js";
-import { publicPlatformScript } from "./publicConfig.js";
-import { appRouter } from "../routers.js";
-import { createContext } from "./context.js";
-import { serveStatic, setupVite } from "./vite.js";
-import { dashboardRouter } from "../routes/dashboards.js";
+import { registerOAuthRoutes } from "./oauth";
+import { publicPlatformScript } from "./publicConfig";
+import { appRouter } from "../routers";
+import { createContext } from "./context";
+import { dashboardRouter } from "../routes/dashboards";
 
 export async function createApp() {
   const app = express();
@@ -35,25 +34,26 @@ export async function createApp() {
 
 // Só inicia o servidor HTTP tradicional quando não estiver na Vercel
 if (!process.env.VERCEL) {
-  createApp()
-    .then(async (app) => {
-      const server = createServer(app);
-      if (process.env.NODE_ENV === "development") {
-        await setupVite(app, server);
-      } else {
-        serveStatic(app);
-      }
+  void (async () => {
+    // Vite só é importado para desenvolvimento/servidor tradicional, não na Vercel.
+    const { serveStatic, setupVite } = await import("./vite");
+    const app = await createApp();
+    const server = createServer(app);
+    if (process.env.NODE_ENV === "development") {
+      await setupVite(app, server);
+    } else {
+      serveStatic(app);
+    }
 
-      const port = Number(process.env.PORT || "3000");
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
-      server.on("error", (error) => {
-        console.error("Server failed:", error.message);
-        process.exit(1);
-      });
-      server.listen(port, "0.0.0.0", () => console.log(`Server listening on port ${port}`));
-    })
-    .catch((error) => {
-      console.error(error);
+    const port = Number(process.env.PORT || "3000");
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
+    server.on("error", (error) => {
+      console.error("Server failed:", error.message);
       process.exit(1);
     });
+    server.listen(port, "0.0.0.0", () => console.log(`Server listening on port ${port}`));
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
 }

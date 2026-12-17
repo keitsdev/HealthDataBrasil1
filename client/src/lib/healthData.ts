@@ -31,12 +31,13 @@ export type DashboardSnapshot = {
   municipalities: MunicipalityDatum[];
   totals: Record<Exclude<DiseaseKey, "all">, number>;
   trend: Array<{ month: string; mpox: number; yellowFever: number; flu: number }>;
+  warnings?: string[];
 };
 
 export const DISEASES: DiseaseMeta[] = [
   { key: "mpox", label: "Mpox", shortLabel: "Mpox", color: "#8E2C5A", softColor: "#F9E7F0", shape: "circle", ramp: ["#F6E3EC","#E3A9C4","#C96496","#A53A71","#6E1B48"], description: "Notificações e casos monitorados", source: "API Dados Abertos · Vigilância e Meio Ambiente", unit: "casos", measures: [{ key: "all", label: "Todos os casos", share: 1 }, { key: "confirmed", label: "Casos confirmados", share: 0.64 }, { key: "suspected", label: "Casos suspeitos", share: 0.36 }] },
   { key: "yellowFever", label: "Febre amarela", shortLabel: "Febre amarela", color: "#9A5B00", softColor: "#FFF1D8", shape: "triangle", ramp: ["#FDF0D5","#F5CC85","#E3A12F","#B87000","#7A4600"], description: "Epizootias em primatas não humanos", source: "API Dados Abertos · Arboviroses", unit: "epizootias", measures: [{ key: "all", label: "Todas as epizootias", share: 1 }, { key: "confirmed", label: "Epizootias confirmadas", share: 0.58 }, { key: "suspected", label: "Epizootias em investigação", share: 0.42 }] },
-  { key: "flu", label: "Síndrome gripal", shortLabel: "Síndrome gripal", color: "#1D6A72", softColor: "#DDF3F1", shape: "square", ramp: ["#DFF1F1","#A6D5D8","#5FAEB5","#2F8189","#14494F"], description: "Notificações de SG no e-SUS Notifica", source: "API OpenSearch · e-SUS Notifica", unit: "notificações", measures: [{ key: "all", label: "Todas as notificações", share: 1 }, { key: "positive", label: "Testes positivos", share: 0.31 }, { key: "closed", label: "Casos encerrados", share: 0.72 }] },
+  { key: "flu", label: "Síndrome gripal", shortLabel: "Síndrome gripal", color: "#1D6A72", softColor: "#DDF3F1", shape: "square", ramp: ["#DFF1F1","#A6D5D8","#5FAEB5","#2F8189","#14494F"], description: "Notificações de SG no e-SUS Notifica", source: "API OpenSearch · e-SUS Notifica", unit: "notificações", measures: [{ key: "all", label: "Todas as notificações", share: 1 }] },
 ];
 
 // As 12 cidades do sistema original (antes MAIN_CITIES tinha só 10 e excluía Eunápolis e Paulo Afonso do mapa/comparação).

@@ -1,5 +1,3 @@
-import { getSupabase } from "../_core/supabase.js";
-
 export interface HealthRecord {
   codigo_ibge_7: string;
   doenca: "mpox" | "yellowFever" | "flu";
@@ -8,11 +6,16 @@ export interface HealthRecord {
   quantidade: number;
 }
 
-type SourceCode = "mpox_api" | "yellow_fever_api" | "esus_opensearch";
 type DiseaseKey = HealthRecord["doenca"];
 type MeasureKey = HealthRecord["medida"];
 type BucketMap = Map<string, number>;
 type RawRow = Record<string, unknown>;
+type CollectedSource = {
+  buckets: BucketMap;
+  sourceRows: number;
+  pages: number;
+  truncated: boolean;
+};
 
 export const MUNICIPIOS_BA = [
   { codigo_ibge_7: "2927408", codigo_ibge_6: "292740", nome: "Salvador", regiao: "Leste" },
@@ -35,7 +38,7 @@ const IBGE_6_TO_7: Record<string, string> = Object.fromEntries(
 const VALID_IBGE_7 = new Set<string>(MUNICIPIOS_BA.map((municipality) => municipality.codigo_ibge_7));
 const PAGE_SIZE = 1000;
 const DEFAULT_MAX_PAGES = 20;
-const UPSERT_CHUNK_SIZE = 500;
+const LIVE_CACHE_TTL_MS = 5 * 60_000;
 
 function normalizeIbge7(rawCode: unknown): string | null {
   const digits = String(rawCode ?? "").replace(/\D/g, "");
@@ -89,7 +92,10 @@ async function fetchAllPages(url: string, payloadKeys: string[]) {
     pageUrl.searchParams.set("limit", String(PAGE_SIZE));
     pageUrl.searchParams.set("offset", String(offset));
 
-    const response = await fetch(pageUrl, { headers: { Accept: "application/json" } });
+    const response = await fetch(pageUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!response.ok) throw new Error(`API HTTP ${response.status} (${pageUrl.pathname})`);
     const page = rowsFromPayload(await response.json(), payloadKeys);
     rows.push(...page);
@@ -110,13 +116,9 @@ async function collectMpox() {
   );
 
   for (const row of result.rows) {
-    const uf = String(row.sg_uf || row.sg_uf_not || row.uf || row.uf_residencia || "").toUpperCase();
-    const coUf = String(row.co_uf_res ?? "");
-    if ((uf && uf !== "BA") || (!uf && coUf && coUf !== "29")) continue;
-
-    const ibge = normalizeIbge7(
-      row.id_mn_resi || row.id_municip || row.co_mun_res || row.codigo_ibge || row.municipio_ibge
-    );
+    const uf = String(row.sg_uf || row.uf || row.uf_residencia || "").toUpperCase();
+    if (uf && uf !== "BA") continue;
+    const ibge = normalizeIbge7(row.co_mun_res || row.codigo_ibge || row.municipio_ibge);
     const month = extractCompetencia(row.dt_notific || row.data_notificacao || row.dt_sin_pri);
     if (!ibge || !month) continue;
 
@@ -141,18 +143,14 @@ async function collectYellowFever() {
   );
 
   for (const row of result.rows) {
-    const uf = String(row.uf_ocor || row.sg_uf || row.uf_ocorrencia || row.uf || "").toUpperCase();
-    const coUf = String(row.cod_uf_ocor ?? "");
-    if ((uf && uf !== "BA") || (!uf && coUf && coUf !== "29")) continue;
-
-    const ibge = normalizeIbge7(
-      row.cod_mun_ocor || row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia
-    );
+    const uf = String(row.sg_uf || row.uf_ocorrencia || row.uf || "").toUpperCase();
+    if (uf && uf !== "BA") continue;
+    const ibge = normalizeIbge7(row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia);
     const year = row.ano_ocor || row.ano;
     const monthNumber = row.mes_ocor || row.mes;
     const month = year && monthNumber
       ? `${String(year).padStart(4, "0")}-${String(monthNumber).padStart(2, "0")}`
-      : extractCompetencia(row.data_ocor || row.dt_ocor || row.data_ocorrencia);
+      : extractCompetencia(row.dt_ocor || row.data_ocorrencia);
     if (!ibge || !month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) continue;
 
     const classification = String(row.classificacao || row.situacao || "").toLowerCase();
@@ -189,6 +187,7 @@ async function collectFlu() {
         },
       },
     }),
+    signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) throw new Error(`e-SUS OpenSearch HTTP ${response.status}`);
 
@@ -211,102 +210,58 @@ async function collectFlu() {
 
 const COLLECTORS: Array<{
   disease: DiseaseKey;
-  source: SourceCode;
-  collect: () => Promise<{ buckets: BucketMap; sourceRows: number; pages: number; truncated: boolean }>;
+  collect: () => Promise<CollectedSource>;
 }> = [
-  { disease: "mpox", source: "mpox_api", collect: collectMpox },
-  { disease: "yellowFever", source: "yellow_fever_api", collect: collectYellowFever },
-  { disease: "flu", source: "esus_opensearch", collect: collectFlu },
+  { disease: "mpox", collect: collectMpox },
+  { disease: "yellowFever", collect: collectYellowFever },
+  { disease: "flu", collect: collectFlu },
 ];
 
-function mapToRows(buckets: BucketMap, source: SourceCode) {
+function mapToRows(buckets: BucketMap): HealthRecord[] {
   return Array.from(buckets.entries(), ([key, quantity]) => {
     const [codigo_ibge_7, doenca, medida, competencia] = key.split("|");
     return {
       codigo_ibge_7,
-      doenca,
-      medida,
+      doenca: doenca as DiseaseKey,
+      medida: medida as HealthRecord["medida"],
       competencia,
       quantidade: quantity,
-      fonte_codigo: source,
-      coletado_em: new Date().toISOString(),
     };
   });
 }
 
-async function saveRows(source: SourceCode, rows: ReturnType<typeof mapToRows>) {
-  const supabase = getSupabase();
-  for (let start = 0; start < rows.length; start += UPSERT_CHUNK_SIZE) {
-    const chunk = rows.slice(start, start + UPSERT_CHUNK_SIZE);
-    const { error } = await supabase.from("health_records").upsert(chunk, {
-      onConflict: "codigo_ibge_7,doenca,medida,competencia,fonte_codigo",
-    });
-    if (error) throw new Error(`Falha ao gravar ${source} no Supabase: ${error.message}`);
-  }
-}
+export type LiveHealthData = {
+  rows: HealthRecord[];
+  warnings: string[];
+  fetchedAt: string;
+};
 
-/** Coleta cada fonte isoladamente e atualiza as contagens persistentes no Supabase. */
-export async function runSupabaseEtlSync() {
-  const supabase = getSupabase();
-  const summary: Record<string, {
-    ok: boolean;
-    count: number;
-    rowsUpserted?: number;
-    pages?: number;
-    truncated?: boolean;
-    error?: string;
-  }> = {};
+let liveCache: { expiresAt: number; value: LiveHealthData } | null = null;
 
-  for (const item of COLLECTORS) {
-    let runId: number | null = null;
-    try {
-      const { data: run, error: runInsertError } = await supabase
-        .from("etl_runs")
-        .insert({ fonte_codigo: item.source, status: "running" })
-        .select("id")
-        .single();
-      if (runInsertError) throw new Error(`Não foi possível iniciar o log do ETL: ${runInsertError.message}`);
-      runId = Number(run.id);
+/** Busca e agrega fontes externas sem persistir dados em banco. */
+export async function fetchLiveHealthRecords(): Promise<LiveHealthData> {
+  if (liveCache && liveCache.expiresAt > Date.now()) return liveCache.value;
 
-      const collected = await item.collect();
-      if (collected.truncated) {
-        const message = `Coleta interrompida no limite de páginas (${getMaxPages()}); nenhum dado parcial foi gravado. Aumente HEALTH_API_MAX_PAGES ou implemente sincronização incremental.`;
-        const { error: runUpdateError } = await supabase
-          .from("etl_runs")
-          .update({ status: "failed", registros_lidos: collected.sourceRows, finalizado_em: new Date().toISOString(), mensagem_erro: message })
-          .eq("id", runId);
-        if (runUpdateError) throw new Error(`Não foi possível fechar o log ETL: ${runUpdateError.message}`);
-        summary[item.disease] = { ok: false, count: collected.sourceRows, rowsUpserted: 0, pages: collected.pages, truncated: true, error: message };
-        continue;
-      }
-
-      const rows = mapToRows(collected.buckets, item.source);
-      await saveRows(item.source, rows);
-      const { error: runUpdateError } = await supabase
-        .from("etl_runs")
-        .update({ status: "completed", registros_lidos: collected.sourceRows, finalizado_em: new Date().toISOString(), mensagem_erro: null })
-        .eq("id", runId);
-      if (runUpdateError) throw new Error(`Dados gravados, mas não foi possível fechar o log ETL: ${runUpdateError.message}`);
-
-      summary[item.disease] = {
-        ok: true,
-        count: collected.sourceRows,
-        rowsUpserted: rows.length,
-        pages: collected.pages,
-        truncated: false,
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (runId !== null) {
-        await supabase
-          .from("etl_runs")
-          .update({ status: "failed", finalizado_em: new Date().toISOString(), mensagem_erro: message })
-          .eq("id", runId);
-      }
-      summary[item.disease] = { ok: false, count: 0, error: message };
+  const results = await Promise.allSettled(COLLECTORS.map(async (item) => {
+    const collected = await item.collect();
+    if (collected.truncated) {
+      throw new Error(`coleta incompleta após ${collected.pages} páginas; ajuste HEALTH_API_MAX_PAGES ou restrinja a consulta na fonte`);
     }
-  }
+    if (collected.sourceRows > 0 && collected.buckets.size === 0) {
+      throw new Error(`${collected.sourceRows} linhas recebidas, mas nenhuma foi reconhecida; confira os campos/formatos da resposta`);
+    }
+    return mapToRows(collected.buckets);
+  }));
 
-  return summary;
+  const rows = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+  const warnings = results.flatMap((result, index) => result.status === "rejected"
+    ? [`${COLLECTORS[index].disease}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`]
+    : []);
+
+  if (rows.length === 0 && warnings.length > 0) throw new Error(warnings.join(" | "));
+
+  const value: LiveHealthData = { rows, warnings, fetchedAt: new Date().toISOString() };
+  // O cache em memória vale apenas para instâncias aquecidas do Vercel; não é persistente.
+  if (rows.length > 0) liveCache = { expiresAt: Date.now() + LIVE_CACHE_TTL_MS, value };
+  return value;
 }
-

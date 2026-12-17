@@ -1,22 +1,13 @@
-import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
-import { getSupabase } from "../_core/supabase.js";
-import { runSupabaseEtlSync } from "../services/etlServices.js";
+import { fetchLiveHealthRecords, MUNICIPIOS_BA, type HealthRecord } from "../services/etlServices";
 
 export const dashboardRouter = Router();
 
 const MONTH_NAMES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
 const DISEASES = ["mpox", "yellowFever", "flu"] as const;
 type Disease = (typeof DISEASES)[number];
-type DashboardRow = {
-  codigo_ibge_7: string;
-  doenca: Disease;
-  medida: string;
-  competencia: string;
-  quantidade: number | string;
-};
-
-type MunicipalityRow = { codigo_ibge_7: string; nome: string; regiao: string };
+type DashboardRow = HealthRecord;
+type Municipality = (typeof MUNICIPIOS_BA)[number];
 
 function getCompetenciasForPeriod(period: string, now = new Date()): string[] {
   const monthsBack = period === "30d" ? 1 : period === "year" ? 12 : 6;
@@ -46,14 +37,6 @@ function isDisease(value: string): value is Disease {
   return (DISEASES as readonly string[]).includes(value);
 }
 
-function isValidSyncToken(authorization: string | undefined, expected: string): boolean {
-  const token = authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-  if (!token) return false;
-  const received = Buffer.from(token);
-  const configured = Buffer.from(expected);
-  return received.length === configured.length && timingSafeEqual(received, configured);
-}
-
 // GET /api/dashboard?uf=BA&disease=...&measure=...&period=...&minValue=...&municipio=...
 dashboardRouter.get("/dashboard", async (req, res) => {
   try {
@@ -69,47 +52,24 @@ dashboardRouter.get("/dashboard", async (req, res) => {
       return res.status(400).json({ error: "minValue deve ser um número maior ou igual a zero." });
     }
 
-    const municipalityFilter = asArray(req.query.municipio);
+    const municipalityFilter = new Set(asArray(req.query.municipio));
+    const municipalities: Municipality[] = MUNICIPIOS_BA
+      .filter((municipality) => municipalityFilter.size === 0 || municipalityFilter.has(municipality.codigo_ibge_7))
+      .slice()
+      .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+
+    // A função do serviço chama as APIs externas e usa cache em memória de 5 min.
+    const live = await fetchLiveHealthRecords();
+    const records = live.rows;
     const periodCompetencies = getCompetenciasForPeriod(period);
     const trendCompetencies = getCompetenciasForPeriod("6m");
-    const competencies = Array.from(new Set([...periodCompetencies, ...trendCompetencies]));
-    const supabase = getSupabase();
-
-    let municipalitiesQuery = supabase
-      .from("municipalities")
-      .select("codigo_ibge_7,nome,regiao")
-      .order("nome", { ascending: true });
-    if (municipalityFilter.length) {
-      municipalitiesQuery = municipalitiesQuery.in("codigo_ibge_7", municipalityFilter);
-    }
-
-    const [municipalityResult, recordsResult, updatedResult] = await Promise.all([
-      municipalitiesQuery,
-      supabase
-        .from("dashboard_monthly_records")
-        .select("codigo_ibge_7,doenca,medida,competencia,quantidade")
-        .in("competencia", competencies),
-      supabase
-        .from("health_records")
-        .select("coletado_em")
-        .order("coletado_em", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-    ]);
-
-    if (municipalityResult.error) throw new Error(`Falha ao consultar municípios: ${municipalityResult.error.message}`);
-    if (recordsResult.error) throw new Error(`Falha ao consultar dados de saúde: ${recordsResult.error.message}`);
-    if (updatedResult.error) throw new Error(`Falha ao consultar atualização: ${updatedResult.error.message}`);
-
-    const municipalitiesInDb = (municipalityResult.data ?? []) as MunicipalityRow[];
-    const records = (recordsResult.data ?? []) as DashboardRow[];
     const periodSet = new Set(periodCompetencies);
     const filteredRecords = records.filter((record) => periodSet.has(record.competencia));
 
     const trend = trendCompetencies.map((competence) => {
       const monthIndex = Number(competence.slice(5, 7)) - 1;
-      const valueFor = (d: Disease) => sumRecords(records, (record) =>
-        record.competencia === competence && record.doenca === d && record.medida === "all"
+      const valueFor = (targetDisease: Disease) => sumRecords(records, (record) =>
+        record.competencia === competence && record.doenca === targetDisease && record.medida === "all"
       );
       return {
         month: MONTH_NAMES[monthIndex] ?? competence,
@@ -122,7 +82,7 @@ dashboardRouter.get("/dashboard", async (req, res) => {
     const currentTrendMonth = trendCompetencies[trendCompetencies.length - 1];
     const previousTrendMonth = trendCompetencies[trendCompetencies.length - 2] ?? currentTrendMonth;
 
-    let resultMunicipalities = municipalitiesInDb.map((municipality) => {
+    let resultMunicipalities = municipalities.map((municipality) => {
       const valueForDisease = (targetDisease: Disease) => {
         const targetMeasure = disease === targetDisease ? measure : "all";
         return sumRecords(filteredRecords, (record) =>
@@ -176,58 +136,22 @@ dashboardRouter.get("/dashboard", async (req, res) => {
       yellowFever: resultMunicipalities.reduce((total, municipality) => total + municipality.yellowFever, 0),
       flu: resultMunicipalities.reduce((total, municipality) => total + municipality.flu, 0),
     };
+    const updatedAt = new Date(live.fetchedAt).toLocaleString("pt-BR", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "America/Bahia",
+    });
 
-    const rawUpdatedAt = (updatedResult.data as { coletado_em?: string } | null)?.coletado_em;
-    const updatedAt = rawUpdatedAt
-      ? new Date(rawUpdatedAt).toLocaleString("pt-BR", {
-          day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "America/Bahia",
-        })
-      : "Sem dados coletados";
-
-    return res.json({ updatedAt, municipalities: resultMunicipalities, totals, trend });
+    // Dados são agregados e públicos; permite cache curto no CDN do Vercel.
+    res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=900");
+    return res.json({ updatedAt, municipalities: resultMunicipalities, totals, trend, warnings: live.warnings });
   } catch (error) {
     console.error("[GET /api/dashboard]", error);
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : "Erro ao consultar o dashboard no Supabase.",
-    });
-  }
-});
-
-// POST /api/etl/sync — protegido para não deixar qualquer visitante iniciar coletas custosas.
-dashboardRouter.post("/etl/sync", async (req, res) => {
-  const expectedToken = process.env.ETL_SYNC_SECRET;
-  if (!expectedToken) {
-    return res.status(503).json({ error: "ETL desabilitado: configure ETL_SYNC_SECRET no servidor." });
-  }
-  if (!isValidSyncToken(req.header("authorization"), expectedToken)) {
-    return res.status(401).json({ error: "Não autorizado." });
-  }
-
-  try {
-    const summary = await runSupabaseEtlSync();
-    const allOk = Object.values(summary).every((source) => source.ok);
-    return res.status(allOk ? 200 : 207).json({ status: allOk ? "completed" : "partial", summary });
-  } catch (error) {
-    console.error("[POST /api/etl/sync]", error);
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : "Erro ao sincronizar dados.",
-    });
-  }
-});
-
-// Endpoint simples para verificar a conectividade da função com Supabase sem expor segredos.
-dashboardRouter.get("/health/db", async (_req, res) => {
-  try {
-    const { count, error } = await getSupabase()
-      .from("municipalities")
-      .select("codigo_ibge_7", { count: "exact", head: true });
-    if (error) throw error;
-    return res.json({ status: "ok", database: "supabase", municipalities: count ?? 0 });
-  } catch (error) {
-    console.error("[GET /api/health/db]", error);
-    return res.status(500).json({
-      status: "error",
-      error: error instanceof Error ? error.message : "Falha na conexão Supabase.",
+    return res.status(502).json({
+      error: error instanceof Error ? error.message : "Não foi possível carregar dados das APIs externas.",
     });
   }
 });
