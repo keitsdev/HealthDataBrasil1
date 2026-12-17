@@ -110,9 +110,13 @@ async function collectMpox() {
   );
 
   for (const row of result.rows) {
-    const uf = String(row.sg_uf || row.uf || row.uf_residencia || "").toUpperCase();
-    if (uf && uf !== "BA") continue;
-    const ibge = normalizeIbge7(row.co_mun_res || row.codigo_ibge || row.municipio_ibge);
+    const uf = String(row.sg_uf || row.sg_uf_not || row.uf || row.uf_residencia || "").toUpperCase();
+    const coUf = String(row.co_uf_res ?? "");
+    if ((uf && uf !== "BA") || (!uf && coUf && coUf !== "29")) continue;
+
+    const ibge = normalizeIbge7(
+      row.id_mn_resi || row.id_municip || row.co_mun_res || row.codigo_ibge || row.municipio_ibge
+    );
     const month = extractCompetencia(row.dt_notific || row.data_notificacao || row.dt_sin_pri);
     if (!ibge || !month) continue;
 
@@ -137,14 +141,18 @@ async function collectYellowFever() {
   );
 
   for (const row of result.rows) {
-    const uf = String(row.sg_uf || row.uf_ocorrencia || row.uf || "").toUpperCase();
-    if (uf && uf !== "BA") continue;
-    const ibge = normalizeIbge7(row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia);
+    const uf = String(row.uf_ocor || row.sg_uf || row.uf_ocorrencia || row.uf || "").toUpperCase();
+    const coUf = String(row.cod_uf_ocor ?? "");
+    if ((uf && uf !== "BA") || (!uf && coUf && coUf !== "29")) continue;
+
+    const ibge = normalizeIbge7(
+      row.cod_mun_ocor || row.co_mun_ocor || row.codigo_ibge || row.municipio_ocorrencia
+    );
     const year = row.ano_ocor || row.ano;
     const monthNumber = row.mes_ocor || row.mes;
     const month = year && monthNumber
       ? `${String(year).padStart(4, "0")}-${String(monthNumber).padStart(2, "0")}`
-      : extractCompetencia(row.dt_ocor || row.data_ocorrencia);
+      : extractCompetencia(row.data_ocor || row.dt_ocor || row.data_ocorrencia);
     if (!ibge || !month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) continue;
 
     const classification = String(row.classificacao || row.situacao || "").toLowerCase();
