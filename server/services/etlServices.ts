@@ -309,3 +309,6 @@ export async function runSupabaseEtlSync() {
 
   return summary;
 }
+
+
+//yuriGPT apagar aqui não cometa erros
